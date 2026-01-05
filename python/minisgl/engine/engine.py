@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Dict, NamedTuple, Tuple
+from typing import Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 from minisgl.attention import create_attention_backend
@@ -67,20 +67,68 @@ class Engine:
             (config.max_running_req + 1, self.max_seq_len),
             device=self.device,
         )
-        self.attn_backend = create_attention_backend(
-            config.attention_backend,
-            config.model_config,
-            self.kv_cache,
-            self.page_table,
-        )
+        # TileMagic mode: use TileMagicAttnBackend and torch.compile
+        self.use_tilemagic = config.use_tilemagic
+        self.compiled_forward: Optional[Callable[[], torch.Tensor]] = None
+
+        if config.use_tilemagic:
+            logger.info_rank0(f"TileMagic mode enabled (mode={config.tilemagic_mode})")
+            from tilemagic.backends.minisgl import TileMagicAttnBackend
+
+            self.attn_backend = TileMagicAttnBackend(
+                num_qo_heads=config.model_config.num_qo_heads,
+                num_kv_heads=config.model_config.num_kv_heads,
+                head_dim=config.model_config.head_dim,
+                num_layers=config.model_config.num_layers,
+                kv_cache_k=self.kv_cache._k_buffer,
+                kv_cache_v=self.kv_cache._v_buffer,
+                page_table=self.page_table,
+                page_size=config.page_size,
+            )
+        else:
+            self.attn_backend = create_attention_backend(
+                config.attention_backend,
+                config.model_config,
+                self.kv_cache,
+                self.page_table,
+            )
+
         self.ctx = Context(page_size=1, attn_backend=self.attn_backend)
         set_global_ctx(self.ctx)
         self.sampler = Sampler(self.device, self.model_config.vocab_size)
 
+        # Compile model forward with TileMagic backend
+        if config.use_tilemagic:
+            import tilemagic
+            from tilemagic.config import TileMagicConfig, set_config
+
+            # Configure TileMagic mode with IRPrint/Diagnostic options
+            tm_config = TileMagicConfig(
+                mode=config.tilemagic_mode,
+                verbose=config.tilemagic_verbose,
+                dump_ir=config.tilemagic_dump_ir,
+            )
+            set_config(tm_config)
+
+            # Store diagnostic/irprint settings for later use
+            self.tilemagic_dump_ir = config.tilemagic_dump_ir
+            self.tilemagic_dump_diagram = config.tilemagic_dump_diagram
+            self.tilemagic_verbose = config.tilemagic_verbose
+
+            # Compile model.forward with TileMagic backend
+            self.compiled_forward = torch.compile(
+                self.model.forward,
+                backend="tilemagic",
+            )
+            logger.info_rank0("Model compiled with TileMagic backend")
+
+            # If diagram dump requested, we'll dump after first forward
+            self._ir_dumped = False
+
         post_free_memory = self._sync_get_memory()[0]
         logger.info_rank0(f"Free memory after initialization: {mem_GB(post_free_memory)}")
 
-        # cuda graph related
+        # cuda graph related (skip when using TileMagic mode)
         self.dummy_req = Req(
             input_ids=torch.tensor([0], dtype=torch.int32, device="cpu"),
             table_idx=config.max_running_req,
@@ -91,13 +139,19 @@ class Engine:
             cache_handle=None,  # type: ignore
         )
         self.page_table[self.dummy_req.table_idx].fill_(self.dummy_page)
+
+        # Skip CUDA graph capture in TileMagic mode (parallel optimization approaches)
+        # Use empty list to completely disable graph capture
+        cuda_graph_bs = [] if config.use_tilemagic else config.cuda_graph_bs
+        cuda_graph_max_bs = 0 if config.use_tilemagic else config.cuda_graph_max_bs
+
         self.graph_runner = GraphRunner(
             stream=self.stream,
             device=self.device,
             model=self.model,
             attn_backend=self.attn_backend,
-            cuda_graph_bs=config.cuda_graph_bs,
-            cuda_graph_max_bs=config.cuda_graph_max_bs,
+            cuda_graph_bs=cuda_graph_bs,
+            cuda_graph_max_bs=cuda_graph_max_bs,
             free_memory=init_free_memory,
             max_seq_len=self.max_seq_len,
             vocab_size=self.model_config.vocab_size,
@@ -188,9 +242,14 @@ class Engine:
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
-            if self.graph_runner.can_use_cuda_graph(batch):
+            if self.use_tilemagic and self.compiled_forward is not None:
+                # TileMagic mode: use torch.compile'd model forward
+                logits = self.compiled_forward()
+            elif self.graph_runner.can_use_cuda_graph(batch):
+                # CUDA graph mode: replay captured graph
                 logits = self.graph_runner.replay(batch)
             else:
+                # Direct execution
                 logits = self.model.forward()
 
         for req in batch.reqs:

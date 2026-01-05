@@ -29,6 +29,13 @@ class EngineConfig:
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
 
+    # TileMagic integration
+    use_tilemagic: bool = False  # Enable TileMagic mode (parallel to CUDA graph)
+    tilemagic_mode: str = "dispatch"  # "dispatch", "tilelang", "megakernel"
+    tilemagic_dump_ir: bool = False  # Dump IR after compilation (text format)
+    tilemagic_dump_diagram: bool = False  # Dump IR as Mermaid diagram
+    tilemagic_verbose: bool = False  # Enable verbose diagnostics
+
     @cached_property
     def hf_config(self):
         return cached_load_hf_config(self.model_path)
