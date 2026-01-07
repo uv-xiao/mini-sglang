@@ -21,6 +21,22 @@ def torch_dtype(dtype: torch.dtype):
 
 
 def nvtx_annotate(name: str, layer_id_field: str | None = None):
+    """Annotate function with NVTX range for profiling.
+
+    For torch.compile compatibility, this is a no-op decorator - NVTX ranges
+    would cause guards on the name strings that trigger recompilation.
+    To enable NVTX profiling, set MINISGL_NVTX_ENABLED=1.
+    """
+    import os
+    nvtx_enabled = os.environ.get("MINISGL_NVTX_ENABLED", "0") == "1"
+
+    if not nvtx_enabled:
+        # No-op decorator for torch.compile compatibility
+        def decorator(fn):
+            return fn
+        return decorator
+
+    # NVTX enabled - use the wrapper
     import torch.cuda.nvtx as nvtx
 
     def decorator(fn):

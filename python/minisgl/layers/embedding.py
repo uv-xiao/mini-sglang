@@ -31,7 +31,7 @@ class VocabParallelEmbedding(BaseOP):
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from minisgl.kernel import indexing
+        from minisgl.kernel.custom_ops import indexing
 
         y = indexing(
             weights=self.weight,
@@ -88,8 +88,11 @@ class ParallelLMHead(VocabParallelEmbedding):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         ctx = get_global_ctx()
         batch = ctx.batch
-        bs = batch.size
+        # Note: batch.is_prefill causes guard on phase string. This is handled by
+        # using separate compiled graphs for prefill and decode in Engine.forward_batch().
         if batch.is_prefill:
+            # Use x.shape[0] for bs instead of batch.size to avoid guards on len(reqs)
+            bs = x.shape[0]
             indices = batch.attn_metadata.get_last_indices(bs)
             x = x[indices].contiguous()
             del indices
@@ -101,7 +104,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         input_shape = logits.shape
         output_tensor = self._comm.all_gather(logits)
 
-        if bs == 1:
+        # Use tensor shape for control flow instead of batch.size
+        if logits.shape[0] == 1:
             return output_tensor.view(1, -1)[:, : self.num_embeddings]
 
         output_tensor = output_tensor.view((self.tp_size,) + input_shape)

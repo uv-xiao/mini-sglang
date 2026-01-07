@@ -80,10 +80,11 @@ class Engine:
                 num_kv_heads=config.model_config.num_kv_heads,
                 head_dim=config.model_config.head_dim,
                 num_layers=config.model_config.num_layers,
-                kv_cache_k=self.kv_cache._k_buffer,
-                kv_cache_v=self.kv_cache._v_buffer,
+                kvcache=self.kv_cache,
                 page_table=self.page_table,
                 page_size=config.page_size,
+                device=self.device,
+                dtype=self.dtype,
             )
         else:
             self.attn_backend = create_attention_backend(
@@ -115,12 +116,36 @@ class Engine:
             self.tilemagic_dump_diagram = config.tilemagic_dump_diagram
             self.tilemagic_verbose = config.tilemagic_verbose
 
+            # Pre-warm JIT kernels BEFORE torch.compile
+            # Mini-sglang uses JIT-compiled CUDA kernels that compile on first use.
+            # If this happens inside torch.compile'd forward, it causes graph breaks.
+            # Solution: trigger JIT compilation now, so compiled forward only runs kernels.
+            self._warmup_jit_kernels()
+
             # Compile model.forward with TileMagic backend
-            self.compiled_forward = torch.compile(
+            # We compile separate graphs for prefill and decode phases since they have
+            # fundamentally different behavior (e.g., LMHead slicing in prefill only)
+            #
+            # Shape handling modes (following vLLM patterns):
+            # A) Dynamic mode (current): dynamic=True allows Dynamo to recompile for
+            #    new shapes. Simpler, good for development and variable workloads.
+            # B) Static mode (future): compile_sizes=[1,2,4,8,...] with padding for
+            #    production workloads with predictable batch sizes.
+            #
+            # Using fullgraph=True to require complete graph capture without breaks.
+            self.compiled_forward_prefill = torch.compile(
                 self.model.forward,
                 backend="tilemagic",
+                fullgraph=True,  # Require full graph, fail on breaks
+                dynamic=True,    # Dynamic shapes for variable batch sizes
             )
-            logger.info_rank0("Model compiled with TileMagic backend")
+            self.compiled_forward_decode = torch.compile(
+                self.model.forward,
+                backend="tilemagic",
+                fullgraph=True,
+                dynamic=True,    # Dynamic shapes for variable batch sizes
+            )
+            logger.info_rank0("Model compiled with TileMagic backend (prefill + decode, dynamic shapes)")
 
             # If diagram dump requested, we'll dump after first forward
             self._ir_dumped = False
@@ -218,6 +243,29 @@ class Engine:
         logger.info(f"Allocating {num_pages} pages for KV cache, K + V = {mem_GB(real_kv_size)}")
         return num_pages
 
+    def _warmup_jit_kernels(self) -> None:
+        """Pre-warm JIT-compiled CUDA kernels before torch.compile.
+
+        Mini-sglang uses @lru_cache decorated functions that JIT-compile CUDA
+        kernels on first use. If this compilation happens inside a torch.compile'd
+        forward pass, it causes graph breaks.
+
+        Solution: Trigger JIT compilation HERE, before torch.compile, so the
+        compiled forward only executes pre-compiled kernels.
+        """
+        from minisgl.kernel.custom_ops import warmup_jit_kernels
+
+        logger.info_rank0("Pre-warming JIT kernels...")
+        warmup_jit_kernels(
+            hidden_size=self.model_config.hidden_size,
+            head_dim=self.model_config.head_dim,
+            num_kv_heads=self.model_config.num_kv_heads,
+            intermediate_size=self.model_config.intermediate_size,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        logger.info_rank0("JIT kernel warmup complete")
+
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""
         torch.cuda.synchronize(self.device)
@@ -242,9 +290,30 @@ class Engine:
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
-            if self.use_tilemagic and self.compiled_forward is not None:
-                # TileMagic mode: use torch.compile'd model forward
-                logits = self.compiled_forward()
+            if self.use_tilemagic:
+                # TileMagic mode: use torch.compile'd model forward with ForwardContext
+                #
+                # Key architecture (following vLLM's pattern):
+                # 1. prepare_metadata(): Calls FlashInfer plan() - OUTSIDE compiled graph
+                # 2. set_forward_context(): Sets context for custom op access
+                # 3. compiled_forward(): FX graph with tilemagic::attention custom op
+                #    - Custom op calls wrapper.run() - INSIDE compiled graph
+                #
+                # This separation makes attention traceable by torch.compile.
+
+                from tilemagic.forward_context import set_forward_context
+
+                # Step 1: Prepare metadata and call plan() BEFORE compiled graph
+                self.attn_backend.prepare_metadata(batch)
+
+                # Step 2 & 3: Set context and run compiled forward
+                with set_forward_context(self.attn_backend, batch, self.kv_cache):
+                    # Use separate compiled graphs for prefill and decode
+                    # The phase dispatch happens OUTSIDE compiled graph (no guards)
+                    if batch.is_prefill:
+                        logits = self.compiled_forward_prefill()
+                    else:
+                        logits = self.compiled_forward_decode()
             elif self.graph_runner.can_use_cuda_graph(batch):
                 # CUDA graph mode: replay captured graph
                 logits = self.graph_runner.replay(batch)

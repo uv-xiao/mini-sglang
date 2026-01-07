@@ -76,6 +76,20 @@ class Batch:
     padded_reqs: List[Req] = field(init=False)  # may contain some dummy reqs for padding
     # this field should be set by attention backend
     attn_metadata: BaseAttnMetadata = field(init=False)
+    # Tensor-based metadata for torch.compile compatibility (avoid guards on Python values)
+    # These are scalar tensors that can be used in control flow without causing guards
+    is_prefill_tensor: torch.Tensor = field(init=False)  # 1 for prefill, 0 for decode
+
+    def __post_init__(self):
+        # Create tensor-based metadata for torch.compile compatibility
+        # These are updated when input_ids is set via the scheduler
+        self.is_prefill_tensor = torch.tensor(
+            1 if self.phase == "prefill" else 0,
+            dtype=torch.int32,
+            device="cpu"
+        )
+        # Size tensor will be set when input_ids is set
+        self._size_tensor: torch.Tensor | None = None
 
     @property
     def is_prefill(self) -> bool:
@@ -88,6 +102,13 @@ class Batch:
     @property
     def size(self) -> int:
         return len(self.reqs)
+
+    @property
+    def size_tensor(self) -> torch.Tensor:
+        """Return batch size as a tensor for torch.compile compatibility."""
+        if self._size_tensor is None:
+            self._size_tensor = torch.tensor(len(self.reqs), dtype=torch.int32, device="cpu")
+        return self._size_tensor
 
     @property
     def padded_size(self) -> int:
