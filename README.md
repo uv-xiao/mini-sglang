@@ -20,6 +20,7 @@ Mini-SGLang is a compact implementation of [SGLang](https://github.com/sgl-proje
   - **Overlap Scheduling**: Hides CPU scheduling overhead with GPU computation.
   - **Tensor Parallelism**: Scales inference across multiple GPUs.
   - **Optimized Kernels**: Integrates **FlashAttention** and **FlashInfer** for maximum efficiency.
+  - **torch.compile**: Optional compilation with dynamic shapes for additional performance.
   - ...
 
 ## 🚀 Quick Start
@@ -89,7 +90,25 @@ python -m minisgl --model "meta-llama/Llama-3.1-70B-Instruct" --tp 4 --port 3000
 
 Once the server is running, you can send requests using standard tools like `curl` or any OpenAI-compatible client.
 
-### 4. Interactive Shell
+### 4. torch.compile Mode (Experimental)
+
+Enable torch.compile for additional performance with compile ranges:
+
+```bash
+# Compile + CUDA graph hybrid mode (recommended)
+python -m minisgl --model "Qwen/Qwen3-0.6B" \
+  --compile-mode compile+cudagraph \
+  --compile-ranges 64,256,1024
+```
+
+| Mode | Description |
+|------|-------------|
+| `eager` | No optimization (debugging) |
+| `cudagraph` | CUDA graph only (default) |
+| `compile` | torch.compile only |
+| `compile+cudagraph` | Hybrid mode (best performance) |
+
+### 5. Interactive Shell
 
 Chat with your model directly in the terminal by adding the `--shell` flag.
 
