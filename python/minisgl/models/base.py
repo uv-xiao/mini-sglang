@@ -11,4 +11,13 @@ if TYPE_CHECKING:
 
 class BaseLLMModel(ABC, BaseOP):
     @abstractmethod
-    def forward(self) -> torch.Tensor: ...
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Forward pass for the model.
+
+        Args:
+            input_ids: Input token IDs [batch_size] or [total_tokens]
+
+        Returns:
+            Logits tensor [batch_size, vocab_size] or [total_tokens, vocab_size]
+        """
+        ...

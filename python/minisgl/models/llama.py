@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Tuple
 
 import torch
-from minisgl.core import get_global_ctx
 from minisgl.layers import BaseOP, OPList, ParallelLMHead, RMSNormFused, VocabParallelEmbedding
 from minisgl.utils import nvtx_annotate
 
@@ -76,8 +75,16 @@ class LlamaForCausalLM(BaseLLMModel):
         )
         super().__init__()
 
-    def forward(self) -> torch.Tensor:
-        output = self.model.forward(get_global_ctx().batch.input_ids)
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Forward pass with explicit input_ids for torch.compile compatibility.
+
+        Args:
+            input_ids: Input token IDs tensor
+
+        Returns:
+            Logits tensor
+        """
+        output = self.model.forward(input_ids)
         logits = self.lm_head.forward(output)
         return logits
 

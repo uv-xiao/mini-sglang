@@ -6,6 +6,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Dict, List, Literal
 
 import torch
+import torch._dynamo
 from minisgl.distributed import get_tp_info
 from minisgl.env import ENV
 from minisgl.utils import divide_even
@@ -178,9 +179,16 @@ class FlashInferBackend(BaseAttnBackend):
         self.cached_ones_cpu = torch.ones(next_len, dtype=torch.int32, pin_memory=True)
         return self.cached_ones_cpu[:bs]
 
+    @torch._dynamo.disable(recursive=False)
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
     ) -> torch.Tensor:
+        """FlashInfer attention forward.
+
+        Note: Marked as non-traceable for torch.compile. The batch object attributes
+        (out_loc, attn_metadata) are runtime values that can't be traced. FlashInfer
+        kernels also require special handling for torch.compile.
+        """
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
         self._initialize_metadata_once(metadata)
@@ -223,6 +231,9 @@ class FlashInferBackend(BaseAttnBackend):
             dtype=self.kvcache.dtype,
             wrapper=self.decode_wrappers if batch.is_decode else self.prefill_wrapper,
         )
+        # Initialize wrapper with plan() - must happen before custom op calls wrapper.run()
+        # This is done here (not lazily) because custom ops access wrapper directly
+        self._initialize_metadata_once(batch.attn_metadata)
 
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
         assert self.capture is None, "Capture already initialized."
@@ -264,14 +275,18 @@ class FlashInferBackend(BaseAttnBackend):
         metadata.positions = capture.positions[:bs]
         batch.input_ids = capture.input_ids[:bs]
         batch.out_loc = capture.out_loc[:bs]
+        # Reset initialized flag so plan() is called on the CUDA graph wrapper
+        metadata.initialized = False
         self._initialize_metadata_once(metadata)
 
     def prepare_for_replay(self, batch: Batch) -> None:
         metadata, bs = batch.attn_metadata, batch.padded_size
-        assert isinstance(metadata, FIMetadata) and not metadata.initialized
+        assert isinstance(metadata, FIMetadata)
         assert self.capture is not None and bs in self.capture_bs
         self.capture.input_ids[:bs].copy_(batch.input_ids)
         self.capture.out_loc[:bs].copy_(batch.out_loc)
         self.capture.positions[:bs].copy_(metadata.positions)
         metadata.wrapper = self.graph_wrappers[bs]
+        # Reset initialized flag so plan() is called on the CUDA graph wrapper
+        metadata.initialized = False
         self._initialize_metadata_once(metadata)

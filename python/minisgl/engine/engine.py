@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Dict, NamedTuple, Tuple
+from typing import TYPE_CHECKING, Dict, NamedTuple, Tuple
 
 import torch
 from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
+from minisgl.forward_context import set_forward_context
 from minisgl.kvcache import create_kvcache
 from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_hf_weight
 from minisgl.utils import divide_even, init_logger, torch_dtype
 
+from .compile import CompileRunner, create_compile_runner
 from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory, mem_GB
 from .sample import BatchSamplingArgs, Sampler
+
+if TYPE_CHECKING:
+    from minisgl.core import SamplingParams
 
 logger = init_logger(__name__)
 
@@ -91,6 +96,7 @@ class Engine:
             cache_handle=None,  # type: ignore
         )
         self.page_table[self.dummy_req.table_idx].fill_(self.dummy_page)
+        # Initialize graph runner for cudagraph mode
         self.graph_runner = GraphRunner(
             stream=self.stream,
             device=self.device,
@@ -103,6 +109,25 @@ class Engine:
             vocab_size=self.model_config.vocab_size,
             dummy_req=self.dummy_req,
         )
+
+        # Initialize compile runner for torch.compile mode
+        self.compile_runner: CompileRunner | None = create_compile_runner(
+            model=self.model,
+            ctx=self.ctx,
+            config=config,
+            attn_backend=self.attn_backend,
+            device=self.device,
+            stream=self.stream,
+        )
+
+        # Warm up compile runner if enabled
+        if self.compile_runner is not None:
+            logger.info("Warming up torch.compile...")
+            self.compile_runner.warmup(self._create_dummy_batch)
+            logger.info("torch.compile warmup complete")
+
+        # Store config for mode checking
+        self.config = config
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         if config.tp_info.size == 1 or config.use_pynccl:
@@ -185,13 +210,52 @@ class Engine:
 
         return min_free_memory, max_free_memory
 
+    def _create_dummy_batch(self, bs: int) -> Batch:
+        """Create a dummy batch for warmup with the given batch size."""
+        # Create dummy requests
+        dummy_reqs = []
+        for i in range(bs):
+            req = Req(
+                input_ids=torch.tensor([0], dtype=torch.int32, device="cpu"),
+                table_idx=i,
+                cached_len=0,
+                output_len=1,
+                uid=-1 - i,
+                sampling_params=None,  # type: ignore
+                cache_handle=None,  # type: ignore
+            )
+            # Fill page table with dummy page
+            self.page_table[i, 0] = self.dummy_page
+            dummy_reqs.append(req)
+
+        # Create batch
+        batch = Batch(
+            reqs=dummy_reqs,
+            phase="decode",  # Use decode for warmup
+        )
+        # Set padded_reqs (required by prepare_metadata)
+        batch.padded_reqs = dummy_reqs
+        # Create dummy input_ids tensor (required for torch.compile warmup)
+        batch.input_ids = torch.zeros(bs, dtype=torch.int32, device=self.device)
+        # Create dummy out_loc (required by attention backend for store_kv)
+        # Use the dummy_page for all locations
+        batch.out_loc = torch.full((bs,), self.dummy_page, dtype=torch.int32, device=self.device)
+        return batch
+
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
-            if self.graph_runner.can_use_cuda_graph(batch):
-                logits = self.graph_runner.replay(batch)
-            else:
-                logits = self.model.forward()
+            # Set forward context for torch.compile custom ops (vLLM pattern)
+            # Custom ops access this context to get runtime metadata without
+            # creating guards that would break compilation.
+            with set_forward_context(
+                attn_metadata=batch.attn_metadata,
+                kvcache=self.kv_cache,
+                out_loc=batch.out_loc,
+                is_prefill=batch.is_prefill,
+                batch_size=batch.size,
+            ):
+                logits = self._forward_dispatch(batch)
 
         for req in batch.reqs:
             req.complete_one()
@@ -202,7 +266,22 @@ class Engine:
         copy_done_event.record(self.stream)
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 
+    def _forward_dispatch(self, batch: Batch) -> torch.Tensor:
+        """Dispatch forward pass based on compile mode."""
+        # Compile mode (with or without cudagraph)
+        if self.compile_runner is not None:
+            return self.compile_runner.forward(batch)
+
+        # Legacy cudagraph mode
+        if self.graph_runner.can_use_cuda_graph(batch):
+            return self.graph_runner.replay(batch)
+
+        # Eager mode fallback - pass input_ids explicitly
+        return self.model.forward(batch.input_ids)
+
     def shutdown(self) -> None:
+        if self.compile_runner is not None:
+            self.compile_runner.destroy()
         self.graph_runner.destroy_cuda_graphs()
         torch.distributed.destroy_process_group()
         destroy_distributed()

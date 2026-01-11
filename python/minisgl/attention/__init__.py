@@ -85,10 +85,20 @@ def create_attention_backend(
     return SUPPORTED_ATTENTION_BACKENDS[backend](config, kvcache, page_table)
 
 
+def register_custom_ops() -> bool:
+    """Register custom ops for torch.compile compatibility.
+
+    Note: All custom ops are now in kernel/ops.py and auto-registered at import.
+    This function is kept for API compatibility.
+    """
+    return True
+
+
 __all__ = [
     "BaseAttnMetadata",
     "BaseAttnBackend",
     "create_attention_backend",
     "SUPPORTED_ATTENTION_BACKENDS",
     "validate_backend",
+    "register_custom_ops",
 ]

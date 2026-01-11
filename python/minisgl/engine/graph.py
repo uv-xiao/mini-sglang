@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Dict, List
 import torch
 from minisgl.core import Batch, Req, get_global_ctx
 from minisgl.distributed import get_tp_info
+from minisgl.forward_context import set_forward_context
 from minisgl.utils import init_logger
 from tqdm import tqdm
 
@@ -65,7 +66,7 @@ class GraphRunner:
             free_memory=free_memory,
         )
         self.attn_backend = attn_backend
-        self.max_graph_bs = max(cuda_graph_bs)
+        self.max_graph_bs = max(cuda_graph_bs) if cuda_graph_bs else 0
         self.graph_bs_list = sorted(cuda_graph_bs)
         self.dummy_req = dummy_req
         self.stream = stream
@@ -108,9 +109,17 @@ class GraphRunner:
             batch = Batch(reqs=[self.dummy_req] * bs, phase="decode")
             self.attn_backend.prepare_for_capture(batch)
             with get_global_ctx().forward_batch(batch):
-                self.logits[:bs] = model.forward()
-                with torch.cuda.graph(graph, pool=pool, stream=self.stream):
-                    self.logits[:bs] = model.forward()
+                # Set forward context for custom ops (required for attention, rotary, etc.)
+                with set_forward_context(
+                    attn_metadata=batch.attn_metadata,
+                    kvcache=self.attn_backend.kvcache,
+                    out_loc=batch.out_loc,
+                    is_prefill=batch.is_prefill,
+                    batch_size=batch.size,
+                ):
+                    self.logits[:bs] = model.forward(batch.input_ids)
+                    with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+                        self.logits[:bs] = model.forward(batch.input_ids)
             if pool is None:
                 pool = graph.pool()
             graph_map[bs] = graph
