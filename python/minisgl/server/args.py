@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Tuple
 
 import torch
@@ -200,6 +201,52 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         help="Run the server in shell mode.",
     )
 
+    # Torch.compile arguments
+    parser.add_argument(
+        "--compile-mode",
+        type=str,
+        default=ServerArgs.compile_mode,
+        choices=["eager", "cudagraph", "compile"],
+        help="Execution mode: 'eager' (no optimization), 'cudagraph' (CUDA graph only), "
+        "'compile' (torch.compile with dynamic shapes).",
+    )
+
+    parser.add_argument(
+        "--compile-backend",
+        type=str,
+        default=ServerArgs.compile_backend,
+        choices=["eager", "inductor"],
+        help="Compilation backend: 'eager' (default) runs with custom kernels (fast compile), "
+        "'inductor' uses full Triton codegen (slow compile, potentially faster runtime).",
+    )
+
+    parser.add_argument(
+        "--compile-cache-dir",
+        type=str,
+        default=None,
+        help="Directory to persist compiled graphs for faster startup. "
+        "If not specified, compilation cache is not persisted.",
+    )
+
+    parser.add_argument(
+        "--compile-ranges",
+        type=str,
+        default=None,
+        help="Compile range split points as comma-separated values, e.g., '64,256,1024'. "
+        "Creates ranges: [1,64], [65,256], [257,1024]. Each range gets ONE compiled graph "
+        "with dynamic batch dimension (vLLM primary approach).",
+    )
+
+    parser.add_argument(
+        "--dynamic-shapes-type",
+        type=str,
+        default="backed",
+        choices=["backed", "unbacked", "backed_size_oblivious"],
+        help="Dynamic shapes type for torch.compile. 'backed' (default) uses guard dropping "
+        "for maximum performance but may be unsound. 'unbacked' guarantees no guards but "
+        "may have data-dependent errors. 'backed_size_oblivious' is experimental.",
+    )
+
     # Parse arguments
     kwargs = parser.parse_args(args).__dict__.copy()
 
@@ -229,6 +276,30 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
 
     kwargs["tp_info"] = DistributedInfo(0, kwargs["tensor_parallel_size"])
     del kwargs["tensor_parallel_size"]
+
+    # Handle compile_cache_dir
+    if kwargs.get("compile_cache_dir") is not None:
+        kwargs["compile_cache_dir"] = Path(os.path.expanduser(kwargs["compile_cache_dir"]))
+
+    # Handle compile_ranges: parse comma-separated string into list of ints
+    if kwargs.get("compile_ranges") is not None:
+        try:
+            split_points = [int(x.strip()) for x in kwargs["compile_ranges"].split(",")]
+            kwargs["compile_ranges_split_points"] = split_points
+        except ValueError:
+            raise ValueError(
+                f"Invalid --compile-ranges format: '{kwargs['compile_ranges']}'. "
+                "Expected comma-separated integers, e.g., '64,256,1024'."
+            )
+    else:
+        kwargs["compile_ranges_split_points"] = None
+    del kwargs["compile_ranges"]
+
+    # Handle dynamic_shapes_type: convert string to enum
+    from minisgl.engine.config import DynamicShapesType
+
+    dynamic_shapes_str = kwargs.pop("dynamic_shapes_type")
+    kwargs["dynamic_shapes_type"] = DynamicShapesType(dynamic_shapes_str)
 
     result = ServerArgs(**kwargs)
     logger = init_logger(__name__)
