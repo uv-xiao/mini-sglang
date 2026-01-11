@@ -6,33 +6,30 @@ from .base import BaseOP
 
 
 class RMSNorm(BaseOP):
-    def __init__(self, size: int, eps: float) -> None:
-        from flashinfer import rmsnorm
+    """RMSNorm layer using custom ops for torch.compile compatibility."""
 
+    def __init__(self, size: int, eps: float) -> None:
         self.eps = eps
         self.weight = torch.empty(size)
-        self.rmsnorm = rmsnorm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.rmsnorm(x, self.weight, self.eps)
+        return torch.ops.minisgl.rmsnorm(x, self.weight, self.eps)
 
     def forward_inplace(self, x: torch.Tensor) -> None:
-        self.rmsnorm(x, self.weight, self.eps, out=x)
+        torch.ops.minisgl.rmsnorm_inplace(x, self.weight, self.eps)
 
 
 class RMSNormFused(BaseOP):
-    def __init__(self, size: int, eps: float) -> None:
-        from flashinfer import fused_add_rmsnorm, rmsnorm
+    """Fused RMSNorm layer using custom ops for torch.compile compatibility."""
 
+    def __init__(self, size: int, eps: float) -> None:
         self.eps = eps
         self.weight = torch.empty(size)
-        self.rmsnorm = rmsnorm
-        self.fused_add_rmsnorm = fused_add_rmsnorm
 
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
-            return self.rmsnorm(x, self.weight, self.eps), x
-        self.fused_add_rmsnorm(x, residual, self.weight, self.eps)
+            return torch.ops.minisgl.rmsnorm(x, self.weight, self.eps), x
+        torch.ops.minisgl.fused_add_rmsnorm(x, residual, self.weight, self.eps)
         return x, residual

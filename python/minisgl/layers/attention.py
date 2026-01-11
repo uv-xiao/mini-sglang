@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from minisgl.core import get_global_ctx
 from minisgl.distributed import get_tp_info
 from minisgl.utils import divide_even
 
@@ -45,15 +44,32 @@ class AttentionLayer(StateLessOP):
         self.k_norm = k_norm
 
     def forward(self, qkv: torch.Tensor) -> torch.Tensor:
-        ctx = get_global_ctx()
-        metadata = ctx.batch.attn_metadata
+        """Attention forward pass with full torch.compile graph capture.
+
+        Uses custom ops for rotary embedding and attention to avoid graph breaks.
+        The custom ops access ForwardContext internally, which is set before the
+        compiled graph is executed.
+        """
         q, k, v = qkv.split([self.qo_attn_dim, self.kv_attn_dim, self.kv_attn_dim], dim=-1)
+
+        # Apply QK norms if present (these are regular tensor ops, traceable by Dynamo)
         if self.q_norm is not None:
             self.q_norm.forward_inplace(q.view(-1, self.num_qo_heads, self.head_dim))
         if self.k_norm is not None:
             self.k_norm.forward_inplace(k.view(-1, self.num_kv_heads, self.head_dim))
-        if self.rotary:
-            q, k = self.rotary.forward(metadata.positions, q, k)
+
+        # Reshape to 3D for rotary and attention
         q = q.view(-1, self.num_qo_heads, self.head_dim)
-        o = ctx.attn_backend.forward(q, k, v, self.layer_id, ctx.batch)
+        k = k.view(-1, self.num_kv_heads, self.head_dim)
+        v = v.view(-1, self.num_kv_heads, self.head_dim)
+
+        # Apply rotary embedding via custom op (gets positions from ForwardContext)
+        if self.rotary:
+            torch.ops.minisgl.apply_rotary(
+                q, k, self.rotary._cos_sin_cache, self.head_dim
+            )
+
+        # Run attention via custom op (handles store_kv + FlashInfer run)
+        o = torch.ops.minisgl.attention(q, k, v, self.layer_id)
+
         return o.view(-1, self.qo_attn_dim)

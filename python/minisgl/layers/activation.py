@@ -7,9 +7,14 @@ if TYPE_CHECKING:
 
 
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
-    from flashinfer import silu_and_mul
+    """Fused SiLU activation and element-wise multiplication.
 
-    return silu_and_mul(x)
+    Uses custom op for torch.compile compatibility - the FlashInfer kernel
+    does lazy JIT compilation which causes graph breaks.
+    """
+    import torch
+
+    return torch.ops.minisgl.silu_and_mul(x)
 
 
 __all__ = ["silu_and_mul"]

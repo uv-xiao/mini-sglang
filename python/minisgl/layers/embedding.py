@@ -4,7 +4,6 @@ from typing import Dict
 
 import torch
 import torch.nn.functional as F
-from minisgl.core import get_global_ctx
 from minisgl.distributed import DistributedCommunicator, get_tp_info
 from minisgl.utils import divide_up, nvtx_annotate
 
@@ -31,15 +30,15 @@ class VocabParallelEmbedding(BaseOP):
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from minisgl.kernel import indexing
-
-        y = indexing(
-            weights=self.weight,
-            indices=x,
-            vocab_range=self.vocab_range if self.tp_size > 1 else None,
-        )
-
-        return self._comm.all_reduce(y) if self.tp_size > 1 else y
+        # Use custom ops for torch.compile compatibility
+        # During tracing, uses register_fake; at runtime, runs eager
+        if self.tp_size > 1:
+            y = torch.ops.minisgl.indexing_with_range(
+                self.weight, x, self.vocab_range[0], self.vocab_range[1]
+            )
+            return self._comm.all_reduce(y)
+        else:
+            return torch.ops.minisgl.indexing(self.weight, x)
 
 
 class ParallelLMHead(VocabParallelEmbedding):
@@ -86,24 +85,29 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     @nvtx_annotate("LMHead")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        ctx = get_global_ctx()
-        batch = ctx.batch
-        bs = batch.size
-        if batch.is_prefill:
-            indices = batch.attn_metadata.get_last_indices(bs)
-            x = x[indices].contiguous()
-            del indices
+        """LMHead forward with torch.compile compatibility.
+
+        Uses sample_last custom op to handle prefill/decode conditional
+        without creating graph breaks.
+        """
+        # Use custom op for last token sampling (handles prefill/decode internally)
+        x = torch.ops.minisgl.sample_last(x)
 
         module = self.tied_embedding or self
         logits = F.linear(x, module.weight, self.bias)
         if self.tp_size == 1:
             return logits
+
+        # Tensor parallel all-gather
+        bs = logits.shape[0]
         input_shape = logits.shape
         output_tensor = self._comm.all_gather(logits)
 
+        # Special case for batch_size == 1 (common in decode)
         if bs == 1:
             return output_tensor.view(1, -1)[:, : self.num_embeddings]
 
+        # Reshape for tensor parallel
         output_tensor = output_tensor.view((self.tp_size,) + input_shape)
         output_tensor = output_tensor.movedim(0, -1)
         output_tensor = output_tensor.reshape(input_shape[:1] + (self.tp_size * input_shape[1],))
